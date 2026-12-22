@@ -457,7 +457,11 @@ impl vr::IVRSystem026_Interface for System {
             .collect();
 
         trace!("vertices: {vertices:#?}");
-        let count = vertices.len() / 3;
+        // For the line loop OpenVR counts vertices, not triangles.
+        let count = match ty {
+            vr::EHiddenAreaMeshType::LineLoop => vertices.len(),
+            _ => vertices.len() / 3,
+        };
         // XXX: what are we supposed to do here? pVertexData is a random pointer and there's no
         // clear way for the application to deallocate it
         // fortunately it seems like applications don't call this often, so this leakage isn't a
