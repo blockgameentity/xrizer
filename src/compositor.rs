@@ -15,7 +15,7 @@ use openxr as xr;
 use std::mem::offset_of;
 use std::sync::{
     Arc, Mutex, Once,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicI64, AtomicU32, Ordering},
 };
 use std::time::Instant;
 use std::{ffi::c_char, ops::Deref};
@@ -71,7 +71,32 @@ struct FrameMetrics {
     system_start: Instant,
     index: AtomicU32,
     time: AtomicF64,
+    /// Predicted display time (ns) of the previous xrWaitFrame, 0 before the first.
+    last_display_time: AtomicI64,
+    /// Vsyncs the app missed between its last two frames.
+    dropped_frames: AtomicU32,
 }
+
+impl FrameMetrics {
+    /// Records a new predicted display time. OpenXR runtimes space these by one display period
+    /// when the app keeps up, so a wider gap means refreshes were shown without a new frame.
+    fn record_display_time(&self, time_ns: i64, period_ns: i64) {
+        let last = self.last_display_time.swap(time_ns, Ordering::Relaxed);
+        if last <= 0 || period_ns <= 0 {
+            return;
+        }
+        let periods = (time_ns - last + period_ns / 2) / period_ns;
+        // A jump this long is a pause or session restart, not dropped frames.
+        let dropped = if (1..=MAX_DROPPED_FRAMES).contains(&periods) {
+            periods - 1
+        } else {
+            0
+        };
+        self.dropped_frames.store(dropped as u32, Ordering::Relaxed);
+    }
+}
+
+const MAX_DROPPED_FRAMES: i64 = 20;
 
 struct TempBackendData<G: GraphicsBackend> {
     backend: G,
@@ -92,6 +117,8 @@ impl Compositor {
                 system_start: Instant::now(),
                 index: 0.into(),
                 time: 0.0.into(),
+                last_display_time: 0.into(),
+                dropped_frames: 0.into(),
             },
             timing_mode: vr::EVRCompositorTimingMode::Implicit.into(),
             frame_state: FrameState::Submitted.into(),
@@ -119,6 +146,8 @@ impl Compositor {
         }
 
         let (display_time, display_period) = ctrl.with_any_graphics_mut::<wait_frame>(());
+        self.metrics
+            .record_display_time(display_time.as_nanos(), display_period);
         self.openxr.display_time.set(display_time);
         self.openxr
             .display_period_nanos
@@ -611,11 +640,18 @@ impl vr::IVRCompositor029_Interface for Compositor {
         }
 
         unsafe {
+            // Callers only set m_nSize, so anything we don't write below would be stack garbage.
+            let known = std::mem::size_of::<vr::Compositor_FrameTiming>().min(size);
+            let first = offset_of!(vr::Compositor_FrameTiming, m_nFrameIndex);
+            timing.cast::<u8>().add(first).write_bytes(0, known - first);
+
             // TODO: These values are copy/pasted from OpenComposite, determine if real values are
             // necessary/better
             set!(m_nFrameIndex, self.metrics.index.load(Ordering::Relaxed));
             set!(m_nNumFramePresents, 1);
-            set!(m_nNumMisPresented, 0);
+            let dropped = self.metrics.dropped_frames.load(Ordering::Relaxed);
+            set!(m_nNumMisPresented, dropped);
+            set!(m_nNumDroppedFrames, dropped);
             set!(m_nReprojectionFlags, 0);
             set!(m_flSystemTimeInSeconds, self.metrics.time.load());
             set!(m_flPreSubmitGpuMs, 8.0);
@@ -640,6 +676,13 @@ impl vr::IVRCompositor029_Interface for Compositor {
             set!(m_flCompositorUpdateStartMs, 0.0);
             set!(m_flCompositorUpdateEndMs, 0.0);
             set!(m_flCompositorRenderStartMs, 0.0);
+            if let Some(pose) = self
+                .input
+                .get()
+                .and_then(|input| input.get_device_pose(vr::k_unTrackedDeviceIndex_Hmd, None))
+            {
+                set!(m_HmdPose, pose);
+            }
         }
 
         true
@@ -1756,6 +1799,59 @@ mod tests {
     }
 
     #[test]
+    fn frame_timing_has_no_uninitialized_fields() {
+        let f = Fixture::new();
+        assert_eq!(f.wait_get_poses(), None);
+        // Callers only set m_nSize and leave the rest of the struct as it was on their stack.
+        let mut timing = [0xAAu8; std::mem::size_of::<vr::Compositor_FrameTiming>()];
+        let timing = timing.as_mut_ptr().cast::<vr::Compositor_FrameTiming>();
+        unsafe {
+            (&raw mut (*timing).m_nSize)
+                .write_unaligned(std::mem::size_of::<vr::Compositor_FrameTiming>() as u32);
+        }
+        assert!(f.comp.GetFrameTiming(timing, 0));
+        unsafe {
+            assert_eq!(
+                (&raw const (*timing).m_nNumDroppedFrames).read_unaligned(),
+                0
+            );
+            assert_eq!(
+                (&raw const (*timing).m_nNumVSyncsToFirstView).read_unaligned(),
+                0
+            );
+            assert_eq!(
+                (&raw const (*timing).m_flTransferLatencyMs).read_unaligned(),
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_frames_from_display_time_gaps() {
+        const P: i64 = 11_111_111;
+        let m = FrameMetrics {
+            system_start: Instant::now(),
+            index: 0.into(),
+            time: 0.0.into(),
+            last_display_time: 0.into(),
+            dropped_frames: 0.into(),
+        };
+        let dropped = || m.dropped_frames.load(Ordering::Relaxed);
+        m.record_display_time(1_000_000_000, P);
+        assert_eq!(dropped(), 0, "first frame has nothing to compare to");
+        m.record_display_time(1_000_000_000 + P + 2_000, P);
+        assert_eq!(dropped(), 0, "on time, with jitter");
+        m.record_display_time(1_000_000_000 + 3 * P, P);
+        assert_eq!(dropped(), 1, "one period skipped");
+        m.record_display_time(1_000_000_000 + 7 * P, P);
+        assert_eq!(dropped(), 3);
+        m.record_display_time(1_000_000_000 + 7 * P + 5_000_000_000, P);
+        assert_eq!(dropped(), 0, "a long pause is not a dropped frame");
+        m.record_display_time(1_000_000_000, P);
+        assert_eq!(dropped(), 0, "time going backwards");
+    }
+
+    #[test]
     fn zero_dims_texture() {
         let f = Fixture::new();
         SWAPCHAIN_WIDTH.set(0);
@@ -2021,7 +2117,10 @@ mod tests {
         }
         println!("{total:3} total");
         // locate_views is called twice per real query by the openxr crate (size, then data).
-        assert!(total <= 12, "steady-state frame grew to {total} OpenXR calls");
+        assert!(
+            total <= 12,
+            "steady-state frame grew to {total} OpenXR calls"
+        );
 
         // xrizer's own CPU cost per frame against the fake runtime (build with --release).
         let start = std::time::Instant::now();
