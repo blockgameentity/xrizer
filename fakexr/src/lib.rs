@@ -159,6 +159,14 @@ pub fn get_suggested_bindings(action: xr::Action, profile: xr::Path) -> Vec<Stri
         .collect()
 }
 
+/// Makes xrWaitFrame block for this long, like a real runtime pacing the app.
+pub fn set_wait_frame_delay(session: xr::Session, delay: std::time::Duration) {
+    let session = session.to_handle().unwrap();
+    session
+        .wait_frame_delay_ms
+        .store(delay.as_millis() as u64, Ordering::Relaxed);
+}
+
 pub fn session_frame_state(session: xr::Session) -> FrameState {
     let session = session.to_handle().unwrap();
     session.frame_state.load()
@@ -570,6 +578,7 @@ struct Session {
     should_render: AtomicBool,
     frame_state: AtomicCell<FrameState>,
     with_trackers: AtomicBool,
+    wait_frame_delay_ms: AtomicU64,
 }
 
 impl Session {
@@ -914,6 +923,7 @@ extern "system" fn create_session(
         should_render: false.into(),
         frame_state: FrameState::Ended.into(),
         with_trackers: false.into(),
+        wait_frame_delay_ms: 0.into(),
     });
 
     let tx = sess.event_sender.clone();
@@ -1728,6 +1738,8 @@ extern "system" fn wait_frame(
     state: *mut xr::FrameState,
 ) -> xr::Result {
     let session = get_handle!(session);
+    let delay = session.wait_frame_delay_ms.load(Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(delay));
     if let Err(e) = transition_frame_state(&session.frame_state, FrameState::Waited) {
         return e;
     }

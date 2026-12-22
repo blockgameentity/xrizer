@@ -259,6 +259,12 @@ impl<C: Compositor> OpenXrData<C> {
     }
 
     pub fn set_tracking_space(&self, space: vr::ETrackingUniverseOrigin) {
+        // Games set this every frame. The write lock waits for every reader, and WaitGetPoses
+        // reads across xrWaitFrame, with new readers queueing behind the writer: only take it
+        // for a real change.
+        if self.session_data.get().current_origin == space {
+            return;
+        }
         self.session_data.0.write().unwrap().current_origin = space;
     }
 
@@ -330,8 +336,11 @@ impl<C: Compositor> OpenXrData<C> {
         };
     }
 
-    /// Time since the vsync before now, and that vsync's counter, derived from the predicted
-    /// display time of the current frame: a runtime keeps those on its vsync grid.
+    /// Time since the vsync before now, and that vsync's counter. OpenXR has no vsync times, so
+    /// this uses the grid of predicted display times. Those are photon times, the headset's
+    /// vsync-to-photon delay after its vsync, so the result is off by that delay modulo the
+    /// period. On Monado with a Valve Index at 90 Hz (11.375 ms delay, 11.111 ms period) that is
+    /// 0.26 ms; at other refresh rates it can be several milliseconds.
     /// None if the runtime can't tell us the current time.
     pub fn time_since_last_vsync(&self) -> Option<(Duration, u64)> {
         if !self.enabled_extensions.khr_convert_timespec_time {

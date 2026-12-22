@@ -649,9 +649,12 @@ impl vr::IVRCompositor029_Interface for Compositor {
             // necessary/better
             set!(m_nFrameIndex, self.metrics.index.load(Ordering::Relaxed));
             set!(m_nNumFramePresents, 1);
-            let dropped = self.metrics.dropped_frames.load(Ordering::Relaxed);
-            set!(m_nNumMisPresented, dropped);
-            set!(m_nNumDroppedFrames, dropped);
+            // Frames shown at the wrong vsync aren't known, only repeats of the previous one.
+            set!(m_nNumMisPresented, 0);
+            set!(
+                m_nNumDroppedFrames,
+                self.metrics.dropped_frames.load(Ordering::Relaxed)
+            );
             set!(m_nReprojectionFlags, 0);
             set!(m_flSystemTimeInSeconds, self.metrics.time.load());
             set!(m_flPreSubmitGpuMs, 8.0);
@@ -2153,5 +2156,71 @@ mod tests {
             frame();
         }
         println!("{:?} per frame", start.elapsed() / FRAMES);
+    }
+
+    /// Runs `call` on this thread while another one sits in a slow xrWaitFrame inside
+    /// WaitGetPoses, and returns how long it took.
+    fn time_during_wait_frame(f: &Fixture, call: impl FnOnce()) -> std::time::Duration {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+        let session = f.comp.openxr.session_data.get().session.as_raw();
+        fakexr::set_wait_frame_delay(session, WAIT);
+        let comp = f.comp.clone();
+        let waiter = std::thread::spawn(move || {
+            comp.WaitGetPoses(std::ptr::null_mut(), 0, std::ptr::null_mut(), 0)
+        });
+        std::thread::sleep(WAIT / 5);
+        let start = std::time::Instant::now();
+        call();
+        let took = start.elapsed();
+        assert_eq!(waiter.join().unwrap(), None);
+        fakexr::set_wait_frame_delay(session, std::time::Duration::ZERO);
+        took
+    }
+
+    const BLOCKED: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// Poses and other queries another thread makes each frame must not wait for the frame pacing.
+    #[test]
+    fn queries_do_not_block_on_wait_frame() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        // The only tracking space fakexr can locate in.
+        f.comp.SetTrackingSpace(vr::ETrackingUniverseOrigin::Seated);
+        let mut pose = [vr::TrackedDevicePose_t::default()];
+        let took = time_during_wait_frame(&f, || {
+            f.comp
+                .GetLastPoses(pose.as_mut_ptr(), 1, std::ptr::null_mut(), 0);
+            f.comp.GetTrackingSpace();
+            let mut timing = MaybeUninit::<vr::Compositor_FrameTiming>::uninit();
+            unsafe {
+                (&raw mut (*timing.as_mut_ptr()).m_nSize)
+                    .write(std::mem::size_of::<vr::Compositor_FrameTiming>() as u32);
+            }
+            assert!(f.comp.GetFrameTiming(timing.as_mut_ptr(), 0));
+        });
+        assert!(took < BLOCKED, "{took:?}");
+    }
+
+    /// Unity's SteamVR plugin sets the tracking space every frame. That used to take the session
+    /// write lock, which waited for xrWaitFrame and made every later query queue up behind it.
+    #[test]
+    fn unchanged_tracking_space_does_not_block_on_wait_frame() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        let space = f.comp.GetTrackingSpace();
+        let took = time_during_wait_frame(&f, || f.comp.SetTrackingSpace(space));
+        assert!(took < BLOCKED, "{took:?}");
+    }
+
+    /// Frame submission does wait: the swapchain image of the next frame is only acquired once
+    /// xrWaitFrame has returned.
+    #[test]
+    fn submit_from_another_thread_waits_for_wait_frame() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        let took = time_during_wait_frame(&f, || {
+            f.submit(vr::EVREye::Left);
+        });
+        assert!(took >= BLOCKED, "{took:?}");
     }
 }
