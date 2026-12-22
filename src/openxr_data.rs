@@ -9,7 +9,7 @@ use openvr as vr;
 use openxr as xr;
 use std::mem::ManuallyDrop;
 use std::sync::{
-    RwLock,
+    Mutex, RwLock,
     atomic::{AtomicI64, Ordering},
 };
 use std::time::Duration;
@@ -43,6 +43,8 @@ pub struct OpenXrData<C: Compositor> {
     pub display_time: AtomicXrTime,
     pub display_period_nanos: AtomicI64,
     pub enabled_extensions: xr::ExtensionSet,
+    /// Display period in ns and the refresh rate the runtime reported while it had that period.
+    refresh_rate: Mutex<(i64, f32)>,
 
     /// should only be externally accessed for testing
     pub(crate) input: Injected<crate::input::Input<C>>,
@@ -194,6 +196,7 @@ impl<C: Compositor> OpenXrData<C> {
             display_time: AtomicXrTime(display_time.into()), // This will get replaced on the first WaitGetPoses
             display_period_nanos: 11111111.into(), // This will get replaced on the first WaitGetPoses
             enabled_extensions: exts,
+            refresh_rate: Mutex::new((0, 0.0)),
             input: injector.inject(),
             compositor: injector.inject(),
         })
@@ -355,24 +358,25 @@ impl<C: Compositor> OpenXrData<C> {
     }
 
     pub fn get_refresh_rate(&self) -> f32 {
-        let get_fallback_rate = || {
-            Duration::from_nanos(
-                self.display_period_nanos
-                    .load(Ordering::Relaxed)
-                    .try_into()
-                    .unwrap(),
-            )
-            .as_secs_f32()
-        };
+        let period = self.display_period_nanos.load(Ordering::Relaxed);
+        let from_period = || 1e9 / period as f32;
         if !self.enabled_extensions.fb_display_refresh_rate {
-            return get_fallback_rate();
+            return from_period();
         }
 
-        self.session_data
-            .get()
-            .session
-            .get_display_refresh_rate()
-            .unwrap_or_else(|_| get_fallback_rate())
+        // Games ask every frame (GetFrameTiming), and asking the runtime can be an IPC round
+        // trip. A different refresh rate changes the period, so ask again only then.
+        let mut cached = self.refresh_rate.lock().unwrap();
+        if cached.0 == period {
+            return cached.1;
+        }
+        match self.session_data.get().session.get_display_refresh_rate() {
+            Ok(rate) => {
+                *cached = (period, rate);
+                rate
+            }
+            Err(_) => from_period(),
+        }
     }
 
     fn end_session(&self, session_data: &mut SessionData) {
