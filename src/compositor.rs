@@ -1989,4 +1989,46 @@ mod tests {
         f.comp.PostPresentHandoff();
         f.check_frame_state(fakexr::FrameState::Ended);
     }
+
+    /// Every OpenXR call can be a round trip to the Monado service, so a steady-state frame
+    /// should only make the calls it needs. Run with --nocapture to see the list.
+    #[test]
+    fn calls_per_frame() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        let mut poses: [vr::TrackedDevicePose_t; 0] = [];
+        let mut frame = || {
+            assert_eq!(
+                f.comp.WaitGetPoses(
+                    poses.as_mut_ptr(),
+                    poses.len() as u32,
+                    std::ptr::null_mut(),
+                    0
+                ),
+                None
+            );
+            assert_eq!(f.submit(vr::EVREye::Left), None);
+            assert_eq!(f.submit(vr::EVREye::Right), None);
+            f.comp.PostPresentHandoff();
+        };
+        frame();
+        fakexr::reset_call_counts();
+        frame();
+        let counts = fakexr::call_counts();
+        let total: u32 = counts.iter().map(|(_, n)| n).sum();
+        for (name, n) in &counts {
+            println!("{n:3} {name}");
+        }
+        println!("{total:3} total");
+        // locate_views is called twice per real query by the openxr crate (size, then data).
+        assert!(total <= 12, "steady-state frame grew to {total} OpenXR calls");
+
+        // xrizer's own CPU cost per frame against the fake runtime (build with --release).
+        let start = std::time::Instant::now();
+        const FRAMES: u32 = 2000;
+        for _ in 0..FRAMES {
+            frame();
+        }
+        println!("{:?} per frame", start.elapsed() / FRAMES);
+    }
 }

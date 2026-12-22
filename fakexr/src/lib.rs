@@ -421,8 +421,36 @@ trait XrType {
     fn to_handle(self) -> Option<Arc<Self::Handle>>;
 }
 
+thread_local! {
+    static CALLS: std::cell::RefCell<HashMap<&'static str, u32>> = Default::default();
+}
+
+#[doc(hidden)]
+pub fn record_call(name: &'static str) {
+    CALLS.with(|c| *c.borrow_mut().entry(name).or_default() += 1);
+}
+
+/// Clears the per-thread count of OpenXR calls made into this fake runtime.
+pub fn reset_call_counts() {
+    CALLS.with(|c| c.borrow_mut().clear());
+}
+
+/// OpenXR calls made on this thread since the last reset, as (function, count), sorted by name.
+/// Each call into a real runtime can be a round trip to the Monado service, so this stands in
+/// for per-frame IPC cost. Only calls that look up a handle are counted, and a call that looks
+/// up several handles counts once per lookup.
+pub fn call_counts() -> Vec<(&'static str, u32)> {
+    let mut v: Vec<_> = CALLS.with(|c| c.borrow().iter().map(|(k, v)| (*k, *v)).collect());
+    v.sort();
+    v
+}
+
 macro_rules! get_handle {
     ($handle:expr) => {{
+        {
+            fn here() {}
+            crate::record_call(std::any::type_name_of_val(&here));
+        }
         match <_ as crate::XrType>::to_handle($handle) {
             Some(handle) => handle,
             None => {
