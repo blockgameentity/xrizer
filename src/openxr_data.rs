@@ -330,6 +330,21 @@ impl<C: Compositor> OpenXrData<C> {
         };
     }
 
+    /// Time since the vsync before now, and that vsync's counter, derived from the predicted
+    /// display time of the current frame: a runtime keeps those on its vsync grid.
+    /// None if the runtime can't tell us the current time.
+    pub fn time_since_last_vsync(&self) -> Option<(Duration, u64)> {
+        if !self.enabled_extensions.khr_convert_timespec_time {
+            return None;
+        }
+        let now = self.instance.now().ok()?.as_nanos();
+        vsync_before(
+            now,
+            self.display_time.get().as_nanos(),
+            self.display_period_nanos.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn get_refresh_rate(&self) -> f32 {
         let get_fallback_rate = || {
             Duration::from_nanos(
@@ -843,5 +858,35 @@ mod tests {
 
         drop(data); // Session must be dropped before Vulkan data.
         drop(comp);
+    }
+}
+
+/// The vsync at or before `now_ns` on the grid of `display_ns` spaced `period_ns` apart.
+fn vsync_before(now_ns: i64, display_ns: i64, period_ns: i64) -> Option<(Duration, u64)> {
+    if period_ns <= 0 {
+        return None;
+    }
+    let since = (now_ns - display_ns).rem_euclid(period_ns);
+    let counter = (now_ns - since).div_euclid(period_ns);
+    Some((Duration::from_nanos(since as u64), counter.max(0) as u64))
+}
+
+#[cfg(test)]
+mod vsync_tests {
+    use super::vsync_before;
+    use std::time::Duration;
+
+    #[test]
+    fn vsync_grid() {
+        const P: i64 = 11_111_111;
+        let display = 5_000_000_000;
+        // display time in the future, like right after xrWaitFrame
+        let (since, n) = vsync_before(display - 2 * P + 3_000_000, display, P).unwrap();
+        assert_eq!(since, Duration::from_millis(3));
+        // display time in the past, as when the app is late
+        let (since2, n2) = vsync_before(display + 4 * P + 3_000_000, display, P).unwrap();
+        assert_eq!(since2, Duration::from_millis(3));
+        assert_eq!(n2 - n, 6, "counter advances once per period");
+        assert!(vsync_before(0, 0, 0).is_none());
     }
 }

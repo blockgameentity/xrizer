@@ -302,9 +302,18 @@ impl vr::IVRSystem026_Interface for System {
             }
         }
     }
-    fn GetTimeSinceLastVsync(&self, _: *mut f32, _: *mut u64) -> bool {
-        crate::warn_unimplemented!("GetTimeSinceLastVsync");
-        false
+    fn GetTimeSinceLastVsync(&self, seconds: *mut f32, frame_counter: *mut u64) -> bool {
+        let Some((since, counter)) = self.openxr.time_since_last_vsync() else {
+            crate::warn_unimplemented!("GetTimeSinceLastVsync");
+            return false;
+        };
+        if !seconds.is_null() {
+            unsafe { seconds.write(since.as_secs_f32()) };
+        }
+        if !frame_counter.is_null() {
+            unsafe { frame_counter.write(counter) };
+        }
+        true
     }
     fn GetRuntimeVersion(&self) -> *const std::os::raw::c_char {
         static VERSION: &CStr = c"2.15.6";
