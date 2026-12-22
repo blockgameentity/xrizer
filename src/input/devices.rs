@@ -2,6 +2,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::Mat4;
 use openvr as vr;
@@ -80,7 +81,7 @@ pub struct TrackedDevice {
     pub profile_data: Option<ProfileData>,
     pub profile_path: xr::Path,
     pub connected: bool,
-    pub previous_connected: bool,
+    previous_connected: AtomicBool,
     pose_cache: Mutex<Option<vr::TrackedDevicePose_t>>,
 }
 
@@ -163,7 +164,7 @@ impl TrackedDevice {
             profile_path: profile_path.unwrap_or(xr::Path::NULL),
             connected: matches!(device_type, TrackedDeviceType::Hmd),
             device_type,
-            previous_connected: false,
+            previous_connected: AtomicBool::new(false),
             pose_cache: Mutex::new(None),
         }
     }
@@ -225,13 +226,12 @@ impl TrackedDevice {
         }
     }
 
-    pub fn has_connected_changed(&mut self) -> bool {
-        if self.previous_connected != self.connected {
-            self.previous_connected = self.connected;
-            true
-        } else {
-            false
-        }
+    /// Takes `&self` so that event polling only needs a read lock on the device list. The swap
+    /// makes sure only one of two concurrent pollers reports the change.
+    pub fn has_connected_changed(&self) -> bool {
+        self.previous_connected
+            .swap(self.connected, Ordering::Relaxed)
+            != self.connected
     }
 
     pub fn get_type(&self) -> &TrackedDeviceType {
@@ -462,9 +462,6 @@ impl TrackedDeviceList {
 
     pub fn iter(&self) -> impl Iterator<Item = &TrackedDevice> {
         self.devices.iter()
-    }
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut TrackedDevice> {
-        self.devices.iter_mut()
     }
 }
 
