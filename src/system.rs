@@ -11,6 +11,52 @@ use openvr as vr;
 use openxr as xr;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const VIEW_SPACE_CACHE_TTL: Duration = Duration::from_millis(250);
+
+/// Calls `xrLocateViews` once with a fixed 2-view stack buffer, avoiding both the
+/// openxr crate's two-call length query and its per-frame `Vec` allocation.
+fn locate_views_stereo(
+    session: &SessionData,
+    display_time: xr::Time,
+    space: &xr::Space,
+) -> (xr::ViewStateFlags, [xr::View; 2]) {
+    let locate_info = xr::sys::ViewLocateInfo {
+        ty: xr::sys::ViewLocateInfo::TYPE,
+        next: std::ptr::null(),
+        view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+        display_time,
+        space: space.as_raw(),
+    };
+    let mut view_state = xr::sys::ViewState {
+        ty: xr::sys::ViewState::TYPE,
+        next: std::ptr::null_mut(),
+        view_state_flags: xr::ViewStateFlags::EMPTY,
+    };
+    let mut raw_views = [xr::sys::View::out(std::ptr::null_mut()); 2];
+    let mut count = 0u32;
+    let res = unsafe {
+        (session.session.instance().fp().locate_views)(
+            session.session.as_raw(),
+            &locate_info,
+            &mut view_state,
+            raw_views.len() as u32,
+            &mut count,
+            raw_views.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(res, xr::sys::Result::SUCCESS, "Couldn't locate views: {res}");
+    assert_eq!(count, 2, "Expected 2 views, got {count}");
+    let views = raw_views.map(|v| unsafe {
+        let v = v.assume_init();
+        xr::View {
+            pose: v.pose,
+            fov: v.fov,
+        }
+    });
+    (view_state.view_state_flags, views)
+}
 
 #[derive(Copy, Clone)]
 pub struct ViewData {
@@ -27,11 +73,29 @@ struct ViewDataViewSpace {
 #[derive(Default)]
 struct ViewCache {
     view: Option<ViewDataViewSpace>,
+    view_cached_at: Option<(xr::sys::Session, Instant)>,
     local: Option<ViewData>,
     stage: Option<ViewData>,
 }
 
 impl ViewCache {
+    fn get_or_refresh_view_space(
+        &mut self,
+        session: &SessionData,
+        display_time: xr::Time,
+    ) -> ViewDataViewSpace {
+        let raw_session = session.session.as_raw();
+        let fresh = self.view.is_some()
+            && self
+                .view_cached_at
+                .is_some_and(|(s, t)| s == raw_session && t.elapsed() < VIEW_SPACE_CACHE_TTL);
+        if !fresh {
+            self.view = Some(Self::get_views_view_space(session, display_time));
+            self.view_cached_at = Some((raw_session, Instant::now()));
+        }
+        self.view.unwrap()
+    }
+
     fn get_views(
         &mut self,
         session: &SessionData,
@@ -40,43 +104,39 @@ impl ViewCache {
     ) -> ViewData {
         match ty {
             xr::ReferenceSpaceType::VIEW => {
-                self.view
-                    .get_or_insert_with(|| Self::get_views_view_space(session, display_time))
-                    .data
+                self.get_or_refresh_view_space(session, display_time).data
             }
             xr::ReferenceSpaceType::LOCAL | xr::ReferenceSpaceType::STAGE => {
-                let view = match ty {
-                    xr::ReferenceSpaceType::LOCAL => &mut self.local,
-                    xr::ReferenceSpaceType::STAGE => &mut self.stage,
+                let cached = match ty {
+                    xr::ReferenceSpaceType::LOCAL => self.local,
+                    xr::ReferenceSpaceType::STAGE => self.stage,
                     _ => unreachable!(),
                 };
+                if let Some(data) = cached {
+                    return data;
+                }
 
-                *view.get_or_insert_with(|| {
-                    let view_rots = self
-                        .view
-                        .get_or_insert_with(|| Self::get_views_view_space(session, display_time))
-                        .original_orientations;
-
-                    Self::get_views_other_space(session, display_time, ty, view_rots)
-                })
+                let view_rots = self
+                    .get_or_refresh_view_space(session, display_time)
+                    .original_orientations;
+                let data = Self::get_views_other_space(session, display_time, ty, view_rots);
+                match ty {
+                    xr::ReferenceSpaceType::LOCAL => self.local = Some(data),
+                    xr::ReferenceSpaceType::STAGE => self.stage = Some(data),
+                    _ => unreachable!(),
+                }
+                data
             }
             other => panic!("unexpected reference space type: {other:?}"),
         }
     }
 
     fn get_views_view_space(session: &SessionData, display_time: xr::Time) -> ViewDataViewSpace {
-        let (flags, views) = session
-            .session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                display_time,
-                session.get_space_from_type(xr::ReferenceSpaceType::VIEW),
-            )
-            .expect("Couldn't locate views");
-
-        let mut views: [xr::View; 2] = views
-            .try_into()
-            .unwrap_or_else(|v: Vec<xr::View>| panic!("Expected 2 views, got {}", v.len()));
+        let (flags, mut views) = locate_views_stereo(
+            session,
+            display_time,
+            session.get_space_from_type(xr::ReferenceSpaceType::VIEW),
+        );
 
         let original_orientations = std::array::from_fn(|i| {
             let o = &mut views[i].pose.orientation;
@@ -97,14 +157,11 @@ impl ViewCache {
         ty: xr::ReferenceSpaceType,
         view_data_orientations_inverse: [Quat; 2],
     ) -> ViewData {
-        let (flags, mut views) = session
-            .session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                display_time,
-                session.get_space_from_type(ty),
-            )
-            .expect("Couldn't locate views");
+        let (flags, mut views) = locate_views_stereo(
+            session,
+            display_time,
+            session.get_space_from_type(ty),
+        );
 
         for (
             xr::View {
@@ -128,12 +185,7 @@ impl ViewCache {
             };
         }
 
-        ViewData {
-            flags,
-            views: views
-                .try_into()
-                .unwrap_or_else(|v: Vec<xr::View>| panic!("Expected 2 views, got {}", v.len())),
-        }
+        ViewData { flags, views }
     }
 }
 
@@ -167,8 +219,8 @@ impl System {
         let session = self.openxr.session_data.get();
         let display_time = self.openxr.display_time.get();
         let mut views = self.views.lock().unwrap();
-        *views = ViewCache::default();
-        views.get_views(&session, display_time, xr::ReferenceSpaceType::VIEW);
+        views.local = None;
+        views.stage = None;
         views.get_views(
             &session,
             display_time,

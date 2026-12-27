@@ -1191,6 +1191,7 @@ impl<G: GraphicsBackend> FrameController<G> {
             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
         <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
     {
+        self.backend.flush_frame();
         let (swapchain, initial_format) =
             Self::init_swapchain(session_data, &mut create_info, &mut self.backend);
 
@@ -1238,6 +1239,7 @@ impl<G: GraphicsBackend> FrameController<G> {
     }
 
     fn begin_frame(&mut self) {
+        self.backend.flush_frame();
         if self.image_acquired {
             tracy_span!("release old swapchain image");
             self.swapchain_data
@@ -1324,6 +1326,7 @@ impl<G: GraphicsBackend> FrameController<G> {
 
         trace!("submitted {eye:?}");
         if self.eyes_submitted.iter().all(|eye| eye.is_some()) {
+            self.backend.flush_frame();
             // If the session was restarted while no frame was begun, nothing has been acquired from the new swapchain yet, so there is nothing to release
             if self.image_acquired
                 && let Some(data) = self.swapchain_data.as_mut()
@@ -1347,6 +1350,7 @@ impl<G: GraphicsBackend> FrameController<G> {
         for<'b> &'b crate::overlay::AnySwapchainMap:
             TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
     {
+        self.backend.flush_frame();
         let proj_layer_views = if self.should_render
             && !self.submitting_null
             && self.eyes_submitted.iter().all(|eye| eye.is_some())
@@ -1358,7 +1362,7 @@ impl<G: GraphicsBackend> FrameController<G> {
 
             let crate::system::ViewData { flags, views } =
                 system.get_views(session_data.current_origin_as_reference_space());
-            let mut build_view = |eye_index: usize, view: xr::View| {
+            let build_view = |eye_index: usize, view: xr::View| {
                 let pose = xr::Posef {
                     orientation: if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
                         view.pose.orientation
@@ -1564,7 +1568,7 @@ mod tests {
         }
 
         fn copy_texture_to_swapchain(
-            &self,
+            &mut self,
             _eye: openvr::EVREye,
             _texture: Self::OpenVrTexture,
             _color_space: vr::EColorSpace,
@@ -2159,9 +2163,9 @@ mod tests {
             println!("{n:3} {name}");
         }
         println!("{total:3} total");
-        // locate_views is called twice per real query by the openxr crate (size, then data).
+        // Single-call xrLocateViews + cached VIEW space keeps steady-state frames at 8 calls.
         assert!(
-            total <= 12,
+            total <= 8,
             "steady-state frame grew to {total} OpenXR calls"
         );
 

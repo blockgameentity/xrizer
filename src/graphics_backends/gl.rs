@@ -207,7 +207,7 @@ impl GraphicsBackend for GlData {
     }
 
     fn copy_texture_to_swapchain(
-        &self,
+        &mut self,
         eye: vr::EVREye,
         texture: Self::OpenVrTexture,
         _color_space: vr::EColorSpace,

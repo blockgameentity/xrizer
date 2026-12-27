@@ -7,6 +7,12 @@ use std::collections::HashSet;
 use std::ffi::{CString, c_char};
 use std::sync::{LazyLock, Mutex};
 
+struct PendingCopy {
+    buf: vk::CommandBuffer,
+    image_index: usize,
+    first_game_image: u64,
+}
+
 struct RealSessionData {
     images: Vec<vk::Image>,
     format: vk::Format,
@@ -14,6 +20,12 @@ struct RealSessionData {
     pool: vk::CommandPool,
     bufs: Vec<vk::CommandBuffer>,
     overlay_pipeline: Option<PipelineData>,
+    /// Tracks whether the app uses distinct VkImage handles for Left and Right eyes.
+    /// None = observing first pair, Some(true) = batch both eyes into one vkQueueSubmit,
+    /// Some(false) = app reuses a single image handle, always submit immediately.
+    can_batch: Option<bool>,
+    last_first_eye_image: Option<u64>,
+    pending_copy: Option<PendingCopy>,
 }
 
 pub struct VulkanData {
@@ -130,6 +142,9 @@ impl GraphicsBackend for VulkanData {
             pool,
             bufs,
             overlay_pipeline: Default::default(),
+            can_batch: None,
+            last_first_eye_image: None,
+            pending_copy: None,
         }) {
             unsafe {
                 self.device.destroy_command_pool(data.pool, None);
@@ -163,8 +178,27 @@ impl GraphicsBackend for VulkanData {
         }
     }
 
+    fn flush_frame(&mut self) {
+        let Some(data) = self.real_data.as_mut() else {
+            return;
+        };
+        if let Some(pending) = data.pending_copy.take() {
+            unsafe {
+                self.device.end_command_buffer(pending.buf).unwrap();
+                self.device
+                    .queue_submit(
+                        self.queue,
+                        &[vk::SubmitInfo::default().command_buffers(&[pending.buf])],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+            }
+        }
+        data.last_first_eye_image = None;
+    }
+
     fn copy_texture_to_swapchain(
-        &self,
+        &mut self,
         eye: vr::EVREye,
         texture: *const vr::VRVulkanTextureData_t,
         color_space: vr::EColorSpace,
@@ -180,14 +214,57 @@ impl GraphicsBackend for VulkanData {
                 (unsafe { &*texture }, None)
             };
 
-        let data = self.real_data.as_ref().unwrap();
-        let swapchain_image = data.images[image_index];
-        let buf = data.bufs[2 * image_index + eye as usize];
-
         let (extent, offset) = texture_extent_from_bounds(texture, bounds);
         log::trace!("{eye:?} extent: {extent:?} | bounds: {bounds:?}");
 
-        self.record_commands(buf, || unsafe {
+        let game_image_raw = texture.m_nImage;
+        let device = self.device.clone();
+        let queue = self.queue;
+
+        let data = self.real_data.as_mut().unwrap();
+        let swapchain_image = data.images[image_index];
+        let swapchain_extent = data.extent;
+        let swapchain_format = data.format;
+
+        // If a deferred copy is open for another swapchain image or the same game VkImage
+        // (an app reusing one texture for both eyes), flush it immediately and disable batching.
+        if let Some(pending) = data.pending_copy.as_ref()
+            && (pending.image_index != image_index || pending.first_game_image == game_image_raw)
+        {
+            if pending.first_game_image == game_image_raw {
+                data.can_batch = Some(false);
+            }
+            let pending = data.pending_copy.take().unwrap();
+            unsafe {
+                device.end_command_buffer(pending.buf).unwrap();
+                device
+                    .queue_submit(
+                        queue,
+                        &[vk::SubmitInfo::default().command_buffers(&[pending.buf])],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let appending_second_eye = data.pending_copy.is_some();
+        let buf = if let Some(pending) = data.pending_copy.as_ref() {
+            pending.buf
+        } else {
+            let b = data.bufs[2 * image_index + eye as usize];
+            unsafe {
+                device
+                    .begin_command_buffer(
+                        b,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .unwrap();
+            }
+            b
+        };
+
+        unsafe {
             // transition swapchain image to TRANSFER_DST
             let swapchain_res = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -200,7 +277,7 @@ impl GraphicsBackend for VulkanData {
             // When overwriting the full swapchain layer, discard previous contents
             // to skip an unnecessary color-attachment layout transition on the GPU.
             let full_overwrite =
-                extent.width == data.extent.width && extent.height == data.extent.height;
+                extent.width == swapchain_extent.width && extent.height == swapchain_extent.height;
             let (src_stage, src_access, old_layout) = if full_overwrite {
                 (
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -215,7 +292,7 @@ impl GraphicsBackend for VulkanData {
                 )
             };
 
-            self.device.cmd_pipeline_barrier(
+            device.cmd_pipeline_barrier(
                 buf,
                 src_stage,
                 vk::PipelineStageFlags::TRANSFER,
@@ -241,7 +318,7 @@ impl GraphicsBackend for VulkanData {
                 layer_count: 1,
             };
 
-            let game_image = vk::Image::from_raw(texture.m_nImage);
+            let game_image = vk::Image::from_raw(game_image_raw);
             let game_layer = array_data.map(|d| d.m_unArrayIndex).unwrap_or(0);
 
             let copy = vk::ImageResolve {
@@ -263,7 +340,7 @@ impl GraphicsBackend for VulkanData {
                 color_space,
             );
             if texture.m_nSampleCount > 1 {
-                self.device.cmd_resolve_image(
+                device.cmd_resolve_image(
                     buf,
                     game_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -271,13 +348,13 @@ impl GraphicsBackend for VulkanData {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[copy],
                 );
-            } else if data.format != game_format {
+            } else if swapchain_format != game_format {
                 let end_img_offset = vk::Offset3D {
                     x: extent.width as _,
                     y: extent.height as _,
                     z: 1,
                 };
-                self.device.cmd_blit_image(
+                device.cmd_blit_image(
                     buf,
                     game_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -292,7 +369,7 @@ impl GraphicsBackend for VulkanData {
                     vk::Filter::NEAREST,
                 );
             } else {
-                self.device.cmd_copy_image(
+                device.cmd_copy_image(
                     buf,
                     game_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -301,15 +378,13 @@ impl GraphicsBackend for VulkanData {
                     &[
                         // SAFETY: ImageResolve and ImageCopy have the same fields and layout.
                         #[allow(unused_unsafe, clippy::missing_transmute_annotations)]
-                        unsafe {
-                            std::mem::transmute(copy)
-                        },
+                        std::mem::transmute(copy),
                     ],
                 );
             }
 
             // transition swapchain image back to OPTIMAL
-            self.device.cmd_pipeline_barrier(
+            device.cmd_pipeline_barrier(
                 buf,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -326,7 +401,50 @@ impl GraphicsBackend for VulkanData {
                     ..Default::default()
                 }],
             );
-        });
+        }
+
+        if appending_second_eye {
+            // Both eyes are now recorded in one command buffer: submit once.
+            data.pending_copy = None;
+            unsafe {
+                device.end_command_buffer(buf).unwrap();
+                device
+                    .queue_submit(
+                        queue,
+                        &[vk::SubmitInfo::default().command_buffers(&[buf])],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+            }
+        } else if data.can_batch == Some(true) {
+            // Defer submit until the second eye arrives (or flush_frame is called).
+            data.pending_copy = Some(PendingCopy {
+                buf,
+                image_index,
+                first_game_image: game_image_raw,
+            });
+        } else {
+            // Probe mode (first frame) or single-texture app: submit immediately.
+            if data.can_batch.is_none() {
+                match data.last_first_eye_image {
+                    None => data.last_first_eye_image = Some(game_image_raw),
+                    Some(first) => {
+                        data.can_batch = Some(first != game_image_raw);
+                        data.last_first_eye_image = None;
+                    }
+                }
+            }
+            unsafe {
+                device.end_command_buffer(buf).unwrap();
+                device
+                    .queue_submit(
+                        queue,
+                        &[vk::SubmitInfo::default().command_buffers(&[buf])],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+            }
+        }
 
         xr::Extent2Di {
             width: extent.width as _,

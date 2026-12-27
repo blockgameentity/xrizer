@@ -34,7 +34,7 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
     );
 
     fn copy_texture_to_swapchain(
-        &self,
+        &mut self,
         eye: vr::EVREye,
         texture: Self::OpenVrTexture,
         color_space: vr::EColorSpace,
@@ -42,6 +42,9 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
         image_index: usize,
         submit_flags: vr::EVRSubmitFlags,
     ) -> xr::Extent2Di;
+
+    /// Flush any deferred per-frame GPU copy commands before releasing the swapchain image.
+    fn flush_frame(&mut self) {}
 
     fn copy_overlay_to_swapchain(
         &mut self,
