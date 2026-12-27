@@ -567,7 +567,14 @@ impl Overlay {
                 let images = swapchain
                     .enumerate_images()
                     .expect("Couldn't enumerate swapchain images");
-                backend.store_swapchain_images(images, info.format);
+                backend.store_swapchain_images(
+                    images,
+                    info.format,
+                    xr::Extent2Di {
+                        width: info.width as i32,
+                        height: info.height as i32,
+                    },
+                );
                 SwapchainData {
                     swapchain,
                     info,

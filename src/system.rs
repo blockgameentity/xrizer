@@ -65,7 +65,7 @@ impl ViewCache {
     }
 
     fn get_views_view_space(session: &SessionData, display_time: xr::Time) -> ViewDataViewSpace {
-        let (flags, mut views) = session
+        let (flags, views) = session
             .session
             .locate_views(
                 xr::ViewConfigurationType::PRIMARY_STEREO,
@@ -74,29 +74,19 @@ impl ViewCache {
             )
             .expect("Couldn't locate views");
 
-        let original_orientations = views
-            .iter_mut()
-            .map(
-                |xr::View {
-                     pose: xr::Posef { orientation: o, .. },
-                     ..
-                 }| {
-                    let ret = Quat::from_xyzw(o.x, o.y, o.z, o.w).inverse();
-                    *o = xr::Quaternionf::IDENTITY; // parallel views
-                    ret
-                },
-            )
-            .collect::<Vec<_>>()
+        let mut views: [xr::View; 2] = views
             .try_into()
-            .unwrap();
+            .unwrap_or_else(|v: Vec<xr::View>| panic!("Expected 2 views, got {}", v.len()));
+
+        let original_orientations = std::array::from_fn(|i| {
+            let o = &mut views[i].pose.orientation;
+            let ret = Quat::from_xyzw(o.x, o.y, o.z, o.w).inverse();
+            *o = xr::Quaternionf::IDENTITY; // parallel views
+            ret
+        });
 
         ViewDataViewSpace {
-            data: ViewData {
-                flags,
-                views: views
-                    .try_into()
-                    .unwrap_or_else(|v: Vec<xr::View>| panic!("Expected 2 views, got {}", v.len())),
-            },
+            data: ViewData { flags, views },
             original_orientations,
         }
     }
@@ -174,10 +164,10 @@ impl System {
     }
 
     pub fn reset_views(&self) {
-        std::mem::take(&mut *self.views.lock().unwrap());
         let session = self.openxr.session_data.get();
         let display_time = self.openxr.display_time.get();
         let mut views = self.views.lock().unwrap();
+        *views = ViewCache::default();
         views.get_views(&session, display_time, xr::ReferenceSpaceType::VIEW);
         views.get_views(
             &session,

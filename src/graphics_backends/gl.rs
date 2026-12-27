@@ -164,6 +164,7 @@ impl GraphicsBackend for GlData {
         &mut self,
         images: Vec<<Self::Api as xr::Graphics>::SwapchainImage>,
         format: u32,
+        _extent: xr::Extent2Di,
     ) {
         self.images = images;
         self.format = format;

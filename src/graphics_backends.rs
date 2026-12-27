@@ -30,6 +30,7 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
         &mut self,
         images: Vec<<Self::Api as xr::Graphics>::SwapchainImage>,
         format: <Self::Api as xr::Graphics>::Format,
+        extent: xr::Extent2Di,
     );
 
     fn copy_texture_to_swapchain(

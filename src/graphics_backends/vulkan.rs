@@ -10,6 +10,7 @@ use std::sync::{LazyLock, Mutex};
 struct RealSessionData {
     images: Vec<vk::Image>,
     format: vk::Format,
+    extent: vk::Extent2D,
     pool: vk::CommandPool,
     bufs: Vec<vk::CommandBuffer>,
     overlay_pipeline: Option<PipelineData>,
@@ -95,7 +96,7 @@ impl GraphicsBackend for VulkanData {
             None
         }
     }
-    fn store_swapchain_images(&mut self, images: Vec<u64>, format: u32) {
+    fn store_swapchain_images(&mut self, images: Vec<u64>, format: u32, extent: xr::Extent2Di) {
         let images: Vec<vk::Image> = images.into_iter().map(vk::Image::from_raw).collect();
         let pool = unsafe {
             self.device
@@ -122,6 +123,10 @@ impl GraphicsBackend for VulkanData {
         if let Some(data) = self.real_data.replace(RealSessionData {
             images,
             format: vk::Format::from_raw(format as _),
+            extent: vk::Extent2D {
+                width: extent.width as u32,
+                height: extent.height as u32,
+            },
             pool,
             bufs,
             overlay_pipeline: Default::default(),
@@ -192,17 +197,35 @@ impl GraphicsBackend for VulkanData {
                 layer_count: 1,
             };
 
+            // When overwriting the full swapchain layer, discard previous contents
+            // to skip an unnecessary color-attachment layout transition on the GPU.
+            let full_overwrite =
+                extent.width == data.extent.width && extent.height == data.extent.height;
+            let (src_stage, src_access, old_layout) = if full_overwrite {
+                (
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                    vk::ImageLayout::UNDEFINED,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                )
+            };
+
             self.device.cmd_pipeline_barrier(
                 buf,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                src_stage,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
                 &[vk::ImageMemoryBarrier {
-                    src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
-                    old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    src_access_mask: src_access,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    old_layout,
                     new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     image: swapchain_image,
                     subresource_range: swapchain_res,

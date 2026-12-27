@@ -1125,7 +1125,14 @@ impl<G: GraphicsBackend> FrameController<G> {
             .enumerate_images()
             .expect("Failed to enumerate swapchain images");
 
-        backend.store_swapchain_images(images, create_info.format);
+        backend.store_swapchain_images(
+            images,
+            create_info.format,
+            xr::Extent2Di {
+                width: create_info.width as i32,
+                height: create_info.height as i32,
+            },
+        );
         debug!(
             "Created new swapchain: {}x{}, format = {:?}",
             create_info.width, create_info.height, create_info.format
@@ -1340,9 +1347,7 @@ impl<G: GraphicsBackend> FrameController<G> {
         for<'b> &'b crate::overlay::AnySwapchainMap:
             TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
     {
-        let mut proj_layer_views = Vec::new();
-
-        if self.should_render
+        let proj_layer_views = if self.should_render
             && !self.submitting_null
             && self.eyes_submitted.iter().all(|eye| eye.is_some())
         {
@@ -1353,72 +1358,82 @@ impl<G: GraphicsBackend> FrameController<G> {
 
             let crate::system::ViewData { flags, views } =
                 system.get_views(session_data.current_origin_as_reference_space());
-            proj_layer_views = views
-                .into_iter()
-                .enumerate()
-                .map(|(eye_index, view)| {
-                    let pose = xr::Posef {
-                        orientation: if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-                            view.pose.orientation
-                        } else {
-                            xr::Quaternionf::IDENTITY
-                        },
-                        position: if flags.contains(xr::ViewStateFlags::POSITION_VALID) {
-                            view.pose.position
-                        } else {
-                            xr::Vector3f::default()
-                        },
-                    };
+            let mut build_view = |eye_index: usize, view: xr::View| {
+                let pose = xr::Posef {
+                    orientation: if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                        view.pose.orientation
+                    } else {
+                        xr::Quaternionf::IDENTITY
+                    },
+                    position: if flags.contains(xr::ViewStateFlags::POSITION_VALID) {
+                        view.pose.position
+                    } else {
+                        xr::Vector3f::default()
+                    },
+                };
 
-                    let SubmittedEye {
+                let SubmittedEye {
+                    extent,
+                    flip_vertically,
+                } = self.eyes_submitted[eye_index]
+                    .unwrap_or_else(|| panic!("Eye {eye_index} has not been submitted!"));
+                let mut fov = view.fov;
+                if flip_vertically {
+                    std::mem::swap(&mut fov.angle_up, &mut fov.angle_down);
+                }
+
+                let sub_image = xr::SwapchainSubImage::new()
+                    .swapchain(&swapchain_data.swapchain)
+                    .image_array_index(eye_index as u32)
+                    .image_rect(xr::Rect2Di {
                         extent,
-                        flip_vertically,
-                    } = self.eyes_submitted[eye_index]
-                        .unwrap_or_else(|| panic!("Eye {eye_index} has not been submitted!"));
-                    let mut fov = view.fov;
-                    if flip_vertically {
-                        std::mem::swap(&mut fov.angle_up, &mut fov.angle_down);
-                    }
+                        offset: xr::Offset2Di::default(),
+                    });
 
-                    let sub_image = xr::SwapchainSubImage::new()
-                        .swapchain(&swapchain_data.swapchain)
-                        .image_array_index(eye_index as u32)
-                        .image_rect(xr::Rect2Di {
-                            extent,
-                            offset: xr::Offset2Di::default(),
-                        });
+                xr::CompositionLayerProjectionView::new()
+                    .fov(fov)
+                    .pose(pose)
+                    .sub_image(sub_image)
+            };
+            Some([build_view(0, views[0]), build_view(1, views[1])])
+        } else {
+            None
+        };
 
-                    xr::CompositionLayerProjectionView::new()
-                        .fov(fov)
-                        .pose(pose)
-                        .sub_image(sub_image)
-                })
-                .collect()
-        }
-
-        let mut proj_layer = None;
-        if !proj_layer_views.is_empty() {
+        let proj_layer = proj_layer_views.as_ref().map(|views| {
             trace!("projection layer present");
-            proj_layer = Some(
-                xr::CompositionLayerProjection::new()
-                    .space(session_data.tracking_space())
-                    .views(&proj_layer_views),
-            );
-        }
+            xr::CompositionLayerProjection::new()
+                .space(session_data.tracking_space())
+                .views(views)
+        });
 
-        let mut layers: Vec<&xr::CompositionLayerBase<_>> = Vec::new();
-        if let Some(l) = proj_layer.as_ref() {
-            layers.push(l);
-        }
-        let overlay_layers;
-        if let Some(overlay_man) = overlays {
-            overlay_layers = overlay_man.get_layers(session_data, self.app_fade_grid);
+        let overlay_layers = overlays
+            .map(|overlay_man| overlay_man.get_layers(session_data, self.app_fade_grid))
+            .unwrap_or_default();
+
+        if overlay_layers.is_empty() {
+            let single_layer: [&xr::CompositionLayerBase<_>; 1];
+            let layers: &[&xr::CompositionLayerBase<_>] = match proj_layer.as_ref() {
+                Some(l) => {
+                    single_layer = [l];
+                    &single_layer
+                }
+                None => &[],
+            };
+            self.stream
+                .end(display_time, xr::EnvironmentBlendMode::OPAQUE, layers)
+                .unwrap();
+        } else {
+            let mut layers: Vec<&xr::CompositionLayerBase<_>> =
+                Vec::with_capacity(overlay_layers.len() + usize::from(proj_layer.is_some()));
+            if let Some(l) = proj_layer.as_ref() {
+                layers.push(l);
+            }
             layers.extend(overlay_layers.iter().map(Deref::deref));
+            self.stream
+                .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
+                .unwrap();
         }
-
-        self.stream
-            .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
-            .unwrap();
 
         trace!("frame submitted");
     }
@@ -1543,6 +1558,7 @@ mod tests {
             &mut self,
             _images: Vec<<Self::Api as openxr::Graphics>::SwapchainImage>,
             format: u32,
+            _extent: xr::Extent2Di,
         ) {
             self.swapchain_format.replace(format);
         }
